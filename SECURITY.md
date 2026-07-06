@@ -17,6 +17,6 @@ You should receive an acknowledgment within **3 business days**.
 
 ## Best practices for users
 
-- Treat `PLAYMETRICS_API_KEY` (and any other credentials) as secrets — never
+- Treat `PLAYMETRICS_API_KEY` (and any other credentials) as secrets - never
   commit them, never share them.
 - Use the smallest possible API scope for your integration.

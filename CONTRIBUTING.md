@@ -51,7 +51,7 @@ The CI pipeline runs all three on Python 3.10–3.13 across ubuntu/macos/windows
 
 ## Release process
 
-1. Update `CHANGELOG.md` — move entries from `[Unreleased]` to a new `[X.Y.Z]` section.
+1. Update `CHANGELOG.md` - move entries from `[Unreleased]` to a new `[X.Y.Z]` section.
 2. Bump `__version__` in `src/playmetrics_mcp/__init__.py`.
 3. Commit + tag: `git tag vX.Y.Z && git push --tags`.
 4. GitHub Actions `publish.yml` builds the wheel/sdist and uploads to PyPI.

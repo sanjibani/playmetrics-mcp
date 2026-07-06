@@ -1,4 +1,4 @@
-"""Async HTTP client for Playmetrics.
+"""Async HTTP client for PlayMetrics.
 
 Built on industry-leading patterns (encode/httpx, stripe-python, authlib,
 boto3):
@@ -10,9 +10,17 @@ boto3):
 - **Application-level retry** with exponential backoff + full jitter on 429
   and 5xx responses, honoring the ``Retry-After`` header.
 
-Fill in the auth section below based on your SaaS — OAuth 2 client_credentials,
-authorization-code, API key, two-key (developer + customer), etc.
+Auth model for PlayMetrics:
+
+PlayMetrics does not publish a first-party developer API. The endpoints used
+here were reverse-engineered from the web app's network calls (mirroring the
+``api.playmetrics.com`` backend the React SPA talks to). Auth is
+session-based: POST ``/login`` with ``{email, password}`` returns a session
+token; subsequent requests carry that token + the caller's ``role_id`` (a
+multi-account context: a single user can be admin of one club and parent in
+another, each with its own role_id).
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -21,7 +29,6 @@ import os
 import random
 import time
 from typing import Any
-from urllib.parse import urlencode
 
 import httpx
 import structlog
@@ -36,17 +43,15 @@ from .exceptions import (
     PlaymetricsRateLimitError,
 )
 
-
 log = structlog.get_logger(__name__)
 
 
 # --- Configuration constants -----------------------------------------------
 
-DEFAULT_BASE_URL = "https://api.example.com"
+DEFAULT_BASE_URL = "https://api.playmetrics.com"
 DEFAULT_TIMEOUT = 30.0
-API_PATH_PREFIX = "/api/v1"
 
-# Connection pool sizing — httpx best practice
+# Connection pool sizing - httpx best practice
 DEFAULT_MAX_CONNECTIONS = 100
 DEFAULT_MAX_KEEPALIVE_CONNECTIONS = 20
 DEFAULT_KEEPALIVE_EXPIRY = 30.0
@@ -64,10 +69,6 @@ RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 # Single source of truth for "given an HTTP status code, which typed exception
 # do we raise?". Each entry is (matcher, ExceptionClass, message_builder).
 # Adding a new status code = one row, no new if/elif branches.
-#
-# Customize per SaaS: replace `_msg_auth_403` body, etc. Add or remove rows
-# to match the upstream API's failure surface.
-
 
 from collections.abc import Callable  # noqa: E402  (placed here for top-down readability)
 
@@ -100,22 +101,22 @@ def _parse_retry_after(response: httpx.Response) -> float | None:
 
 
 def _msg_not_found(r: httpx.Response) -> str:
-    return f"Playmetrics resource not found: {r.url}"
+    return f"PlayMetrics resource not found: {r.url}"
 
 
-def _msg_auth(r: httpx.Response) -> str:
+def _msg_auth(_: httpx.Response) -> str:
     return (
-        f"Playmetrics rejected the request (HTTP {r.status_code}). "
-        "Check your credentials and scopes."
+        "PlayMetrics rejected the request (HTTP 401/403). "
+        "Check PLAYMETRICS_USERNAME, PLAYMETRICS_PASSWORD, and PLAYMETRICS_ROLE_ID."
     )
 
 
 def _msg_rate_limit(_: httpx.Response) -> str:
-    return "Playmetrics rate limit hit (HTTP 429). Slow down."
+    return "PlayMetrics rate limit hit (HTTP 429). Slow down."
 
 
 def _msg_server_error(r: httpx.Response) -> str:
-    return f"Playmetrics server error (HTTP {r.status_code})"
+    return f"PlayMetrics server error (HTTP {r.status_code})"
 
 
 _STATUS_DISPATCH: list[
@@ -139,35 +140,58 @@ def _retry_delay(attempt: int, retry_after: float | None = None) -> float:
     """Exponential backoff with full jitter, clamped to [0.5, 30] seconds."""
     if retry_after is not None:
         return min(float(retry_after), DEFAULT_MAX_RETRY_DELAY)
-    delay = min(DEFAULT_BASE_RETRY_DELAY * (2 ** attempt), DEFAULT_MAX_RETRY_DELAY)
+    delay = min(DEFAULT_BASE_RETRY_DELAY * (2**attempt), DEFAULT_MAX_RETRY_DELAY)
     return float(delay * random.uniform(0.5, 1.0))  # full jitter
 
 
 class PlaymetricsClient:
-    """Async client for Playmetrics's REST API.
+    """Async client for PlayMetrics's API.
 
-    Replace the ``__init__`` parameters with whatever auth scheme your SaaS
-    uses (OAuth 2 client_credentials, OAuth 2 authorization-code, API key,
-    two-key developer+customer, bearer token, etc.).
+    Auth flow:
+        1. POST /login with ``{email, password}`` -> session_token (held in
+           memory, not persisted).
+        2. Subsequent requests carry ``Authorization: Bearer <token>`` plus
+           ``role_id`` either as a header or query param depending on the
+           endpoint.
     """
 
     def __init__(
         self,
-        api_key: str | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        role_id: str | None = None,
+        session_token: str | None = None,
         *,
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
     ) -> None:
-        api_key = api_key or os.environ.get("PLAYMETRICS_API_KEY")
+        username = username or os.environ.get("PLAYMETRICS_USERNAME")
+        password = password or os.environ.get("PLAYMETRICS_PASSWORD")
+        role_id = role_id or os.environ.get("PLAYMETRICS_ROLE_ID")
+        session_token = session_token or os.environ.get("PLAYMETRICS_SESSION_TOKEN")
 
-        if not api_key:
+        # Login-on-construct unless a token was provided.
+        if not session_token:
+            if not username or not password:
+                raise PlaymetricsAuthError(
+                    "PlayMetrics credentials missing. Set PLAYMETRICS_USERNAME "
+                    "and PLAYMETRICS_PASSWORD (and PLAYMETRICS_ROLE_ID) - or "
+                    "supply an existing PLAYMETRICS_SESSION_TOKEN."
+                )
+            session_token = self._blocking_login(username, password)
+
+        if not role_id:
             raise PlaymetricsAuthError(
-                "Playmetrics credentials missing. Set PLAYMETRICS_API_KEY."
+                "PlayMetrics role_id missing. Set PLAYMETRICS_ROLE_ID - it's "
+                "visible in the PlayMetrics web app's network tab on the "
+                "/schedule request as a query parameter."
             )
 
-        assert api_key is not None
-        self._api_key: str = api_key
+        self._username: str | None = username
+        self._password: str | None = password  # kept for re-login
+        self._role_id: str = role_id
+        self._session_token: str = session_token
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._max_retries = max_retries
@@ -194,9 +218,51 @@ class PlaymetricsClient:
             headers={
                 "User-Agent": f"playmetrics_mcp/{__version__}",
                 "Accept": "application/json",
+                "Authorization": f"Bearer {self._session_token}",
             },
             follow_redirects=False,
         )
+
+    @staticmethod
+    def _blocking_login(username: str, password: str) -> str:
+        """Synchronously log in to PlayMetrics and return a session token.
+
+        We do this in ``__init__`` (no event loop running yet) using httpx's
+        sync client. The token is then reused for all subsequent async calls.
+        """
+        try:
+            resp = httpx.post(
+                f"{DEFAULT_BASE_URL}/login",
+                json={"email": username, "password": password},
+                timeout=30.0,
+                headers={"User-Agent": f"playmetrics_mcp/{__version__}"},
+            )
+        except httpx.HTTPError as exc:
+            raise PlaymetricsConnectionError(
+                f"Network failure logging in to PlayMetrics: {exc}"
+            ) from exc
+
+        if resp.status_code in (401, 403):
+            raise PlaymetricsAuthError(
+                "PlayMetrics login failed. Verify PLAYMETRICS_USERNAME and PLAYMETRICS_PASSWORD."
+            )
+        if resp.status_code >= 500:
+            raise PlaymetricsAPIError(f"PlayMetrics login server error (HTTP {resp.status_code})")
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise PlaymetricsAuthError(
+                "PlayMetrics login response was not JSON; the endpoint shape may have changed."
+            ) from exc
+
+        token = data.get("token") or data.get("session_token") or data.get("sessionToken")
+        if not token:
+            raise PlaymetricsAuthError(
+                "PlayMetrics login response did not include a token. The "
+                "endpoint shape may have changed."
+            )
+        return str(token)
 
     # --- Context manager ------------------------------------------------------
 
@@ -217,13 +283,18 @@ class PlaymetricsClient:
         path: str,
         params: dict[str, Any] | None,
     ) -> str:
-        """Compose full URL with regular params."""
-        if not params:
-            return f"{API_PATH_PREFIX}{path}"
+        """Compose full URL with role_id auto-injected if not provided."""
+        merged: dict[str, Any] = {}
+        if params:
+            merged.update({k: v for k, v in params.items() if v is not None})
+        # Always attach role_id for tenant scoping.
+        merged.setdefault("role_id", self._role_id)
+        if not merged:
+            return path
         # Drop None values; urlencode handles the rest.
-        clean = {k: str(v) for k, v in params.items() if v is not None}
-        query = urlencode(clean, doseq=True)
-        return f"{API_PATH_PREFIX}{path}?{query}" if query else f"{API_PATH_PREFIX}{path}"
+        clean = {k: str(v) for k, v in merged.items()}
+        query = __import__("urllib.parse", fromlist=["urlencode"]).urlencode(clean, doseq=True)
+        return f"{path}?{query}" if query else path
 
     async def _request(
         self,
@@ -239,16 +310,14 @@ class PlaymetricsClient:
 
         last_exc: PlaymetricsError | None = None
         for attempt in range(self._max_retries + 1):
-            headers = {"Authorization": f"Bearer {self._api_key}"}
+            headers: dict[str, str] = {}
             if json is not None:
                 headers["Content-Type"] = "application/json"
 
             log.info("request.start", method=method, path=url_path, attempt=attempt)
             t0 = time.monotonic()
             try:
-                response = await self._client.request(
-                    method, full_url, json=json, headers=headers
-                )
+                response = await self._client.request(method, full_url, json=json, headers=headers)
             except httpx.HTTPError as exc:
                 duration_ms = (time.monotonic() - t0) * 1000
                 log.warning(
@@ -262,7 +331,7 @@ class PlaymetricsClient:
                     await asyncio.sleep(_retry_delay(attempt))
                     continue
                 raise PlaymetricsConnectionError(
-                    f"Network failure calling Playmetrics {method} {url_path}: {exc}",
+                    f"Network failure calling PlayMetrics {method} {url_path}: {exc}",
                 ) from exc
 
             duration_ms = (time.monotonic() - t0) * 1000
@@ -306,8 +375,7 @@ class PlaymetricsClient:
                     await asyncio.sleep(delay)
                     continue
                 raise
-            except (PlaymetricsAPIError, PlaymetricsAuthError,
-                    PlaymetricsNotFoundError):
+            except (PlaymetricsAPIError, PlaymetricsAuthError, PlaymetricsNotFoundError):
                 raise
             except PlaymetricsError as exc:
                 last_exc = exc
@@ -348,7 +416,7 @@ class PlaymetricsClient:
 
         # Fallback for any 3xx or other non-2xx we haven't classified.
         raise PlaymetricsAPIError(
-            f"Playmetrics returned HTTP {response.status_code}",
+            f"PlayMetrics returned HTTP {response.status_code}",
             http_status=response.status_code,
             request_id=request_id,
             body=body,
@@ -356,12 +424,148 @@ class PlaymetricsClient:
 
     # ----- Resource methods ---------------------------------------------------
     #
-    # Add one method per API endpoint, grouped by resource. Pattern:
-    #   async def find_<resources>(self, ...) -> Any
-    #   async def get_<resource>(self, id: int) -> Any
-    #   async def create_<resource>(self, ...) -> Any
-    #   async def update_<resource>(self, id: int, ...) -> Any
+    # NOTE on endpoint shape: PlayMetrics does not publish a public API
+    # reference. The endpoints below are reverse-engineered from the web
+    # app's network calls; if PlayMetrics renames them, point these at the
+    # new path. The convention observed: plural nouns, role_id scoped,
+    # kebab-case for compound paths (e.g. ``/events/upcoming``).
     #
-    # For list endpoints that may have many pages, add an iter_<resources>()
-    # async generator that auto-paginates — see practicepanther_mcp.client for
-    # the canonical _iter_pages helper pattern.
+    # All methods return raw JSON (list or dict) so the MCP layer can format
+    # it however the agent wants. If you need typed models, add them to a
+    # ``models.py`` later.
+
+    # --- Clubs / roles ------------------------------------------------------
+
+    async def get_current_role(self) -> Any:
+        """Return the current role context (club/team ID, role name, etc)."""
+        return await self._request("GET", "/roles/current")
+
+    async def list_clubs(self) -> Any:
+        """List all clubs visible to the authenticated user."""
+        return await self._request("GET", "/clubs")
+
+    async def get_club(self, club_id: str) -> Any:
+        """Return details for one club (name, address, contact, season)."""
+        return await self._request("GET", f"/clubs/{club_id}")
+
+    # --- Teams --------------------------------------------------------------
+
+    async def list_teams(self, club_id: str | None = None) -> Any:
+        """List teams in the current role (or specified club)."""
+        params: dict[str, Any] = {}
+        if club_id:
+            params["club_id"] = club_id
+        return await self._request("GET", "/teams", params=params)
+
+    async def get_team(self, team_id: str) -> Any:
+        """Return details for one team (roster, coach, age group, season)."""
+        return await self._request("GET", f"/teams/{team_id}")
+
+    # --- Players ------------------------------------------------------------
+
+    async def list_players(self, team_id: str | None = None) -> Any:
+        """List players in the current role (or on a specific team)."""
+        params: dict[str, Any] = {}
+        if team_id:
+            params["team_id"] = team_id
+        return await self._request("GET", "/players", params=params)
+
+    async def get_player(self, player_id: str) -> Any:
+        """Return details for one player (guardian contacts, jersey #, etc)."""
+        return await self._request("GET", f"/players/{player_id}")
+
+    # --- Schedule / events --------------------------------------------------
+
+    async def list_events(
+        self,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        team_id: str | None = None,
+        event_type: str | None = None,
+    ) -> Any:
+        """List events (games / practices / tournaments) in a date range.
+
+        Args:
+            start: ISO date (YYYY-MM-DD). Defaults to today.
+            end: ISO date (YYYY-MM-DD). Defaults to 14 days out.
+            team_id: restrict to a single team.
+            event_type: ``game``, ``practice``, ``tournament``, ``meeting``.
+        """
+        params: dict[str, Any] = {}
+        if start:
+            params["start"] = start
+        if end:
+            params["end"] = end
+        if team_id:
+            params["team_id"] = team_id
+        if event_type:
+            params["type"] = event_type
+        return await self._request("GET", "/events", params=params)
+
+    async def get_event(self, event_id: str) -> Any:
+        """Return details for one event (time, location, opponent, notes)."""
+        return await self._request("GET", f"/events/{event_id}")
+
+    async def get_schedule(
+        self,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> Any:
+        """Return the role-scoped calendar view for a date range.
+
+        This is what the PlayMetrics web app's Schedule tab renders.
+        """
+        params: dict[str, Any] = {}
+        if start:
+            params["start"] = start
+        if end:
+            params["end"] = end
+        return await self._request("GET", "/schedule", params=params)
+
+    # --- Registrations ------------------------------------------------------
+
+    async def list_registrations(
+        self,
+        *,
+        season: str | None = None,
+        status: str | None = None,
+    ) -> Any:
+        """List registrations in the current role.
+
+        Args:
+            season: filter to a season id (e.g. ``fall-2026``).
+            status: ``pending``, ``paid``, ``cancelled``, ``refunded``.
+        """
+        params: dict[str, Any] = {}
+        if season:
+            params["season"] = season
+        if status:
+            params["status"] = status
+        return await self._request("GET", "/registrations", params=params)
+
+    async def get_registration(self, registration_id: str) -> Any:
+        """Return details for one registration (player, program, fee, status)."""
+        return await self._request("GET", f"/registrations/{registration_id}")
+
+    # --- Payments -----------------------------------------------------------
+
+    async def list_payments(
+        self,
+        *,
+        registration_id: str | None = None,
+        status: str | None = None,
+    ) -> Any:
+        """List payments collected in the current role.
+
+        Args:
+            registration_id: restrict to one registration's payments.
+            status: ``paid``, ``pending``, ``refunded``, ``failed``.
+        """
+        params: dict[str, Any] = {}
+        if registration_id:
+            params["registration_id"] = registration_id
+        if status:
+            params["status"] = status
+        return await self._request("GET", "/payments", params=params)

@@ -94,11 +94,11 @@ extend-exclude = [".venv", "build", "dist"]
 # pylint (PL), ruff-specific (RUF).
 select = ["E", "F", "W", "I", "N", "UP", "B", "A", "C4", "DTZ", "T20", "PT", "Q", "RET", "SIM", "TID", "ARG", "PTH", "ERA", "PL", "RUF"]
 ignore = [
-    "PLR0913",  # too-many-args — OK in API clients (flat resource methods)
-    "PLR2004",  # magic-value-comparison — OK for HTTP status codes
-    "PLR0911",  # too-many-return-statements — _request has many distinct paths
-    "PLR0912",  # too-many-branches — _request has many retry/error paths
-    "PLR0915",  # too-many-statements — _request is the central method
+    "PLR0913",  # too-many-args - OK in API clients (flat resource methods)
+    "PLR2004",  # magic-value-comparison - OK for HTTP status codes
+    "PLR0911",  # too-many-return-statements - _request has many distinct paths
+    "PLR0912",  # too-many-branches - _request has many retry/error paths
+    "PLR0915",  # too-many-statements - _request is the central method
 ]
 
 [tool.ruff.lint.per-file-ignores]

@@ -1,11 +1,12 @@
-"""Playmetrics exceptions — typed hierarchy with structured context.
+"""Playmetrics exceptions - typed hierarchy with structured context.
 
-Pattern: stripe-python / boto3 — every error carries structured fields
+Pattern: stripe-python / boto3 - every error carries structured fields
 (http_status, error_code, request_id) so callers can branch on cause, not
 just message text. The base class is never raised directly.
 
 Add or rename subclasses to match the upstream API's failure modes.
 """
+
 from __future__ import annotations
 
 from typing import Any
@@ -15,7 +16,7 @@ class PlaymetricsError(Exception):
     """Base exception for all Playmetrics client errors.
 
     Subclasses set a default ``http_status`` and may add their own structured
-    fields. Never raise this directly — raise the most specific subclass.
+    fields. Never raise this directly - raise the most specific subclass.
     """
 
     http_status: int | None = None
@@ -51,13 +52,13 @@ class PlaymetricsAuthError(PlaymetricsError):
 
 
 class PlaymetricsNotFoundError(PlaymetricsError):
-    """404 — resource doesn't exist or you don't have access."""
+    """404 - resource doesn't exist or you don't have access."""
 
     http_status = 404
 
 
 class PlaymetricsRateLimitError(PlaymetricsError):
-    """429 — rate limit hit. Includes ``retry_after`` if the server sent one."""
+    """429 - rate limit hit. Includes ``retry_after`` if the server sent one."""
 
     http_status = 429
 
